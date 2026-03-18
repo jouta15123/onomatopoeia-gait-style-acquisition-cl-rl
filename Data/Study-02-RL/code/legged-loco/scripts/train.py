@@ -148,6 +148,12 @@ parser.add_argument(
     default=8,
     help="Top-k terms/joints to log for contribution rates.",
 )
+parser.add_argument(
+    "--preflight_only",
+    action="store_true",
+    default=False,
+    help="Run lightweight RL smoke preflight checks and exit before environment creation.",
+)
 
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
@@ -204,6 +210,14 @@ EXPERIMENTS_CSV_COLUMNS = [
     "log_dir",
     "video_dir",
 ]
+
+SMOKE_BASELINE_TASK = "h1_vision_without_speedinput_exp_c_fixed03_res08_newenc"
+STYLE_RUN_REQUIRED_FILES = (
+    "checkpoints/motionclip_full_joint_best.pth",
+    "checkpoints/sem_proj_joint_best.pth",
+    "latent_snapshot_final.npz",
+    "normalization_stats.json",
+)
 
 
 def _format_float_token(value: float) -> str:
@@ -312,6 +326,123 @@ def _enable_run_logging(log_dir: str) -> str | None:
     atexit.register(_cleanup)
     print(f"[INFO] Stdout/stderr are being tee'd to: {log_path}")
     return log_path
+
+
+def _is_running_in_docker() -> bool:
+    return Path("/.dockerenv").exists()
+
+
+def _build_preflight_report(args_cli, env_cfg, agent_cfg) -> dict:
+    report = {
+        "ok": True,
+        "errors": [],
+        "warnings": [],
+        "info": [],
+        "style_run_name": None,
+        "style_run_dir": None,
+        "base_policy_checkpoint": None,
+    }
+
+    commands = getattr(env_cfg, "commands", None)
+    style_cfg = getattr(commands, "style_command", None) if commands is not None else None
+    if style_cfg is None:
+        report["errors"].append(
+            f"Task '{args_cli.task}' has no style_command. Use a style-aware task such as '{SMOKE_BASELINE_TASK}'."
+        )
+    else:
+        style_run_name = str(getattr(style_cfg, "run_name", "") or "").strip()
+        report["style_run_name"] = style_run_name or None
+        style_run_dir = Path(LAYOUT["hoyo_root"]) / "joint_training_results" / style_run_name if style_run_name else None
+        report["style_run_dir"] = str(style_run_dir) if style_run_dir is not None else None
+
+        explicit_style_run = os.environ.get("STYLE_RUN_NAME", "").strip()
+        if explicit_style_run:
+            report["info"].append(f"STYLE_RUN_NAME override active: {explicit_style_run}")
+        elif style_run_name:
+            report["warnings"].append(
+                "STYLE_RUN_NAME is not set. Falling back to the task-config default run name."
+            )
+
+        if not style_run_name:
+            report["errors"].append("Effective style run name is empty.")
+        elif style_run_dir is None or not style_run_dir.exists():
+            report["errors"].append(f"Style run directory not found: {style_run_dir}")
+        else:
+            for rel_path in STYLE_RUN_REQUIRED_FILES:
+                candidate = style_run_dir / rel_path
+                if not candidate.exists():
+                    report["errors"].append(f"Missing style artifact: {candidate}")
+
+    policy_cfg = getattr(agent_cfg, "policy", None)
+    policy_class_name = str(getattr(policy_cfg, "class_name", "") or "")
+    base_policy_checkpoint = getattr(policy_cfg, "base_policy_checkpoint", None) if policy_cfg is not None else None
+    report["base_policy_checkpoint"] = base_policy_checkpoint
+    if policy_class_name in {"ResidualActorCritic", "ActorCriticWithBaseInit"}:
+        if not base_policy_checkpoint:
+            report["errors"].append(
+                f"Policy '{policy_class_name}' requires base_policy_checkpoint, but none is configured."
+            )
+        elif not Path(base_policy_checkpoint).exists():
+            report["errors"].append(f"Base policy checkpoint not found: {base_policy_checkpoint}")
+
+    if torch.cuda.is_available():
+        report["info"].append(f"CUDA available: {torch.cuda.get_device_name(0)}")
+    else:
+        report["errors"].append("CUDA is not available. Isaac Sim RL smoke run requires a visible GPU.")
+
+    hf_cache = os.environ.get("HUGGINGFACE_HUB_CACHE") or os.environ.get("HF_HOME")
+    if hf_cache:
+        if Path(hf_cache).exists():
+            report["info"].append(f"Hugging Face cache: {hf_cache}")
+        else:
+            report["warnings"].append(f"Hugging Face cache path does not exist yet: {hf_cache}")
+    else:
+        report["warnings"].append(
+            "HUGGINGFACE_HUB_CACHE / HF_HOME is unset. First-time model downloads may take longer."
+        )
+
+    if _is_running_in_docker():
+        report["info"].append("Docker runtime detected.")
+    else:
+        report["warnings"].append(
+            "Docker runtime not detected. On RTX 5090, host-side IsaacLab runs may fail earlier than Docker runs."
+        )
+
+    if args_cli.task != SMOKE_BASELINE_TASK:
+        report["warnings"].append(
+            f"Smoke baseline task is '{SMOKE_BASELINE_TASK}', but current task is '{args_cli.task}'."
+        )
+
+    report["ok"] = len(report["errors"]) == 0
+    return report
+
+
+def _emit_preflight_line(line: str) -> None:
+    for stream in (getattr(sys, "__stdout__", None), sys.stdout):
+        if stream is None:
+            continue
+        try:
+            stream.write(line + "\n")
+            stream.flush()
+        except Exception:
+            continue
+
+
+def _print_preflight_report(report: dict) -> None:
+    status = "PASS" if report["ok"] else "FAIL"
+    _emit_preflight_line(f"[PREFLIGHT] {status}")
+    if report.get("style_run_name"):
+        _emit_preflight_line(f"[PREFLIGHT] style_run_name: {report['style_run_name']}")
+    if report.get("style_run_dir"):
+        _emit_preflight_line(f"[PREFLIGHT] style_run_dir: {report['style_run_dir']}")
+    if report.get("base_policy_checkpoint"):
+        _emit_preflight_line(f"[PREFLIGHT] base_policy_checkpoint: {report['base_policy_checkpoint']}")
+    for item in report.get("info", []):
+        _emit_preflight_line(f"[PREFLIGHT][INFO] {item}")
+    for item in report.get("warnings", []):
+        _emit_preflight_line(f"[PREFLIGHT][WARN] {item}")
+    for item in report.get("errors", []):
+        _emit_preflight_line(f"[PREFLIGHT][ERROR] {item}")
 
 
 def _collect_reward_weights(env_cfg) -> dict:
@@ -504,6 +635,8 @@ def _write_run_md(path: str, metadata: dict) -> None:
         f"- Note: {metadata.get('note')}",
         f"- Purpose: {metadata.get('purpose') or 'N/A'}",
         f"- Changes: {metadata.get('changes') or 'N/A'}",
+        f"- Style run name: {metadata.get('style_run_name') or 'N/A'}",
+        f"- Style run dir: {metadata.get('style_run_dir') or 'N/A'}",
         "",
         "## Hyperparameters",
         f"- num_envs: {metadata.get('num_envs')}",
@@ -520,6 +653,7 @@ def _write_run_md(path: str, metadata: dict) -> None:
         "## Reproducibility",
         f"- git_commit: {metadata.get('commit_hash')}",
         f"- command: `{metadata.get('command')}`",
+        f"- base_policy_checkpoint: {metadata.get('base_policy_checkpoint') or 'N/A'}",
         "",
         "## Artifacts",
         f"- log_dir: {metadata.get('log_dir')}",
@@ -543,6 +677,14 @@ def main():
     # )
     env_cfg = parse_env_cfg(args_cli.task, num_envs=args_cli.num_envs)
     agent_cfg: RslRlOnPolicyRunnerCfg = cli_args.parse_rsl_rl_cfg(args_cli.task, args_cli)
+
+    preflight_report = _build_preflight_report(args_cli, env_cfg, agent_cfg)
+    _print_preflight_report(preflight_report)
+    if not preflight_report["ok"]:
+        raise RuntimeError("Preflight checks failed. Fix the reported issues before starting RL training.")
+    if args_cli.preflight_only:
+        print("[INFO] --preflight_only was set. Exiting before environment creation.")
+        return
 
     if args_cli.no_style_reward and args_cli.style_weight is not None:
         raise ValueError("Cannot set both --no_style_reward and --style_weight. Choose one.")
@@ -659,6 +801,8 @@ def main():
         "note": run_note,
         "purpose": args_cli.run_purpose,
         "changes": args_cli.run_changes,
+        "style_run_name": preflight_report.get("style_run_name"),
+        "style_run_dir": preflight_report.get("style_run_dir"),
         "num_envs": num_envs,
         "max_iterations": agent_cfg.max_iterations,
         "learning_rate": learning_rate,
@@ -670,6 +814,7 @@ def main():
         "log_dir": log_dir,
         "stdout_log_path": stdout_log_path,
         "video_dir": os.path.join(log_dir, "videos") if args_cli.video else None,
+        "base_policy_checkpoint": preflight_report.get("base_policy_checkpoint"),
     }
 
     run_md_path = os.path.join(log_dir, "RUN.md")

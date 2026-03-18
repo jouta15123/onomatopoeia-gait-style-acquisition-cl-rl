@@ -1,6 +1,8 @@
 # Command Reference
 
-H1 ロボットの style-aware RL を Docker で回すための実行コマンド集です。
+H1 ロボットの style-aware RL を Docker で回し、任意の contrastive run から RL smoke run へ進むためのコマンド集です。
+
+最初から順番に確認したい場合は [rl-smoke-repro-guide.md](/home/jouta/onomatopoeia-gait-style-acquisition-cl-rl/Docs/rl-smoke-repro-guide.md) を参照してください。
 
 ## 前提
 
@@ -8,6 +10,7 @@ H1 ロボットの style-aware RL を Docker で回すための実行コマン�
 - Docker image 名: `onomatopoeia-archive:isaac`
 - RTX 5090 系では `TORCHDYNAMO_DISABLE=1` を付ける前提
 - Hugging Face の初回ダウンロード待ちが長いので cache mount を推奨
+- host 側の `isaaclab.sh` 直実行は非推奨です。`warp` 不足や Torch/CUDA の相性で先に止まる場合は Docker に切り替えます。
 
 ## 1. Docker image を作る
 
@@ -45,13 +48,53 @@ export ISAACLAB_SH="${ISAACLAB_ROOT}/isaaclab.sh"
 export ONOMATOPOEIA_GAIT_ROOT="${REPO_ROOT}"
 
 export WANDB_ENTITY=jouta15123-osaka-univercity
-export STYLE_RUN_NAME=20260109_optuna_trial1_full
+export STYLE_RUN_NAME=20260127_contrastive_vae_fine_lambda_vae_sarashina_fine_lv0.12_temp0.05_lc2.0_lv0.12_s43_f2000_full8000_full
 export STYLE_CENTROID_MODE=centroid
 ```
 
-`STYLE_RUN_NAME` は RL で使う MotionCLIP 側 run 名です。新しい encoder を使う場合はここを差し替えます。
+`STYLE_RUN_NAME` は RL で使う MotionCLIP 側 run 名です。`h1_vision_without_speedinput_exp_c_fixed03_res08_newenc` を使う場合でも、最終的に使われる encoder run はこの env var を優先します。未指定時のみ task 側の fallback run 名を使います。
 
-## 4. RL smoke run
+## 4. host 側 preflight
+
+Docker に入る前に、最低限の前提を host 側で確認します。
+
+```bash
+cd /home/jouta/onomatopoeia-gait-style-acquisition-cl-rl
+
+docker image ls onomatopoeia-archive:isaac
+docker info | grep -i nvidia
+nvidia-smi
+
+test -d /home/jouta/.cache/huggingface/hub
+test -d /home/jouta/NaVILA-Bench/hoyo_v1_1/joint_training_results/"${STYLE_RUN_NAME}"
+test -f /home/jouta/NaVILA-Bench/hoyo_v1_1/joint_training_results/"${STYLE_RUN_NAME}"/checkpoints/motionclip_full_joint_best.pth
+test -f /home/jouta/NaVILA-Bench/hoyo_v1_1/joint_training_results/"${STYLE_RUN_NAME}"/checkpoints/sem_proj_joint_best.pth
+test -f /home/jouta/NaVILA-Bench/hoyo_v1_1/joint_training_results/"${STYLE_RUN_NAME}"/latent_snapshot_final.npz
+test -f /home/jouta/NaVILA-Bench/hoyo_v1_1/joint_training_results/"${STYLE_RUN_NAME}"/normalization_stats.json
+test -f /home/jouta/NaVILA-Bench/logs/rsl_rl/h1_vision_rough/2024-11-03_15-08-09_height_scan_obst/model_4999_pad877_256.pt
+```
+
+## 5. コンテナ内 preflight
+
+コンテナ内では `train.py --preflight_only` を使って、effective `STYLE_RUN_NAME`、contrastive 成果物、base policy checkpoint、GPU、cache をまとめて確認できます。
+
+```bash
+cd "${REPO_ROOT}"
+
+"${ISAACLAB_SH}" -p "${REPO_ROOT}/legged-loco/scripts/train.py" \
+  --task h1_vision_without_speedinput_exp_c_fixed03_res08_newenc \
+  --num_envs 2 \
+  --max_iterations 10 \
+  --history_length 9 \
+  --seed 42 \
+  --terrain flat \
+  --headless \
+  --preflight_only
+```
+
+`[PREFLIGHT] PASS` が出れば smoke run 開始条件は揃っています。存在しない `STYLE_RUN_NAME` を指定した場合は、この段階で不足ファイル付きで失敗します。
+
+## 6. RL smoke run
 
 2026-03-10 に実行確認した 10 iteration の smoke run です。
 
@@ -64,7 +107,7 @@ cd "${REPO_ROOT}"
   --max_iterations 10 \
   --save_interval 20 \
   --history_length 9 \
-  --run_name smoke_10iter_hfcache_20260310_131426 \
+  --run_name smoke_style_override_20260318 \
   --seed 42 \
   --terrain flat \
   --headless \
@@ -77,13 +120,23 @@ cd "${REPO_ROOT}"
   --style_beta_teacher_motion 1.0
 ```
 
+この task は smoke baseline として固定し、encoder run だけ `STYLE_RUN_NAME` で差し替える想定です。
+
 出力先の例:
 
 ```bash
-${REPO_ROOT}/legged-loco/logs_local/rsl_rl/h1_vision_rough_res08_newenc/
+${REPO_ROOT}/logs/rsl_rl/h1_vision_rough_res08_newenc/
 ```
 
-## 5. 本学習: residual RL
+生成された run の確認例:
+
+```bash
+RUN_DIR=$(find "${REPO_ROOT}/logs/rsl_rl/h1_vision_rough_res08_newenc" -maxdepth 1 -type d | sort | tail -n 1)
+sed -n '1,120p' "${RUN_DIR}/RUN.md"
+tail -n 80 "${RUN_DIR}/train.log"
+```
+
+## 7. 本学習: residual RL
 
 style encoder を固定した residual 学習です。
 
@@ -154,7 +207,7 @@ full fine-tune 比較:
   --style_beta_teacher_motion 1.0
 ```
 
-## 6. 評価
+## 8. 評価
 
 smoke run や本学習の run を評価する例です。
 
@@ -189,7 +242,7 @@ onomatopoeia ごとの style 評価を回す場合:
   --headless
 ```
 
-## 7. stage 実験の補助スクリプト
+## 9. stage 実験の補助スクリプト
 
 `Data/Common/scripts/experiments/run_h1_style_separation.sh` で armA/armB/armC の preflight, stage1, stage2 をまとめて回せます。
 
@@ -208,15 +261,19 @@ STAGE2_ARMS=armB,armC bash Data/Common/scripts/experiments/run_h1_style_separati
 STAGE2_ARMS=armB,armC bash Data/Common/scripts/experiments/run_h1_style_separation.sh stage2-eval
 ```
 
-## 8. よく使う出力先
+## 10. よく使う出力先
 
 ```bash
-${REPO_ROOT}/legged-loco/logs_local/rsl_rl/
+${REPO_ROOT}/logs/rsl_rl/
 ${REPO_ROOT}/eval_results/
 ${REPO_ROOT}/hoyo_v1_1/joint_training_results/
 ```
 
-## 9. 注意
+## 11. 注意
+
+- `STYLE_RUN_NAME` を指定しない場合、task 側の fallback encoder run 名を使います。再現性のため、smoke run と本学習では毎回明示設定を推奨します。
+- `train.py --preflight_only` は gym env 作成前に止まるため、不足ファイルの切り分けに向いています。
+- host 側で `warp` 不足や CUDA/Torch 相性で止まる場合は、そのまま追わず Docker に切り替えてください。
 
 - `legged-loco/scripts/train.py --help` だけでも `isaaclab.app.AppLauncher` を通るので、IsaacSim なしの素の Python では起動しません。
 - 5090 では host 側の `torch 2.5.1+cu118` より、Docker 側の `torch 2.10+cu128` 前提が安全です。

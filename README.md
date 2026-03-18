@@ -16,6 +16,7 @@
 - Contrastive: `Data/Study-01-Contrastive/README.md`
 - RL: `Data/Study-02-RL/README.md`
 - 共通設定: `Data/Common/README.md`
+- RL smoke run 詳細手順: [Docs/rl-smoke-repro-guide.md](/home/jouta/onomatopoeia-gait-style-acquisition-cl-rl/Docs/rl-smoke-repro-guide.md)
 
 
 また、実行に必要なソースコードとして以下をアーカイブ内に保持しています。

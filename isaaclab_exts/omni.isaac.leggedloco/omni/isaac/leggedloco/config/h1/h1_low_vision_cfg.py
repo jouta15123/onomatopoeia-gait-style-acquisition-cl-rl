@@ -60,6 +60,12 @@ BASE_POLICY_CHECKPOINT = str(
     REPO_ROOT / "logs" / "rsl_rl" / "h1_vision_rough" / "2024-11-03_15-08-09_height_scan_obst" / "model_4999_pad877_256.pt"
 )
 
+
+def _resolve_style_run_name(default_run_name: str) -> str:
+    """Allow task defaults to be overridden without introducing a new config path."""
+    env_value = os.environ.get("STYLE_RUN_NAME", "").strip()
+    return env_value or default_run_name
+
 @configclass
 class CustomPpoActorCriticCfg(RslRlPpoActorCriticCfg):
     base_policy_checkpoint: str = None
@@ -759,7 +765,7 @@ class H1VisionRoughEnvCfg_WithoutSpeedInput_ExpC_Fixed03_Res08OldEnc(H1VisionRou
 
     def __post_init__(self):
         super().__post_init__()
-        self.commands.style_command.run_name = "20260109_optuna_trial1_full"
+        self.commands.style_command.run_name = _resolve_style_run_name("20260109_optuna_trial1_full")
 
 
 @configclass
@@ -768,7 +774,9 @@ class H1VisionRoughEnvCfg_WithoutSpeedInput_ExpC_Fixed03_Res08NewEnc(H1VisionRou
 
     def __post_init__(self):
         super().__post_init__()
-        self.commands.style_command.run_name = "20260127_contrastive_vae_fine_lambda_vae_sarashina_fine_lv0.12_temp0.05_lc2.0_lv0.12_s43_f2000_full8000_full"
+        self.commands.style_command.run_name = _resolve_style_run_name(
+            "20260127_contrastive_vae_fine_lambda_vae_sarashina_fine_lv0.12_temp0.05_lc2.0_lv0.12_s43_f2000_full8000_full"
+        )
 
 
 @configclass
